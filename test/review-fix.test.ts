@@ -76,6 +76,9 @@ test('a split failure after redemption still delivers the call', async (t) => {
     splitter: async () => {
       throw new Error('mint hiccup');
     },
+    // M5: keep-and-serve is only sound when the split provably never
+    // landed; this test's hiccup is a pre-submission failure.
+    splitStateCheck: async () => 'unspent',
     onPayment: (info) => seen.push(info.amount),
   });
 

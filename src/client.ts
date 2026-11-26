@@ -38,6 +38,8 @@ export interface WalletFile {
 
 const STORE = process.env.PAYNUT_WALLET ?? 'client-wallet.json';
 const QUOTE_FILE = `${STORE}.quote.json`;
+const INFLIGHT_FILE = `${STORE}.inflight.json`;
+const LOCK_FILE = `${STORE}.lock`;
 const MINT = normalizeMintUrl(process.env.PAYNUT_MINT ?? TEST_MINT);
 const UNIT = 'sat';
 export const DEFAULT_URL = 'http://localhost:8402/paid/fortune';
@@ -279,6 +281,98 @@ export function saveStore(file: string, store: WalletFile) {
   }
 }
 
+/**
+ * Exclusive lock for the wallet file (C6): two CLI processes running at
+ * once would load the same proofs and overwrite each other's saves,
+ * silently discarding one run's balance changes. The lock is a
+ * create-exclusive file holding a random token; a lock older than 120s is
+ * treated as stale (a crashed holder must not brick the wallet forever)
+ * and acquisition gives up after `timeoutMs`. Returns the release
+ * function; releasing only removes the file if it still holds our token.
+ */
+export function acquireWalletLock(lockFile: string, timeoutMs = 15_000): () => void {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = openSync(lockFile, 'wx', 0o600);
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - statSync(lockFile).mtimeMs > 120_000) {
+          rmSync(lockFile, { force: true });
+          continue;
+        }
+      } catch {
+        // The lock raced away; just retry.
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `wallet lock ${lockFile} is held by another paynut process; try again shortly`,
+        );
+      }
+      // Brief sync sleep: this CLI is single-purpose, blocking is fine.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      if (readFileSync(lockFile, 'utf8') === token) rmSync(lockFile, { force: true });
+    } catch {
+      // Already gone.
+    }
+  };
+}
+
+/**
+ * Recover a payment journaled by a previous run that died mid-call (C3):
+ * swap the recorded token back at the mint and bank the proofs. When the
+ * swap fails the record is KEPT (the mint may just be unreachable) and the
+ * token is printed as the last-resort recovery record.
+ */
+export async function recoverInflight(
+  wallet: PaymentWallet,
+  store: WalletFile,
+  save: (s: WalletFile) => void,
+  inflightFile: string,
+): Promise<void> {
+  if (!existsSync(inflightFile)) return;
+  let token: string | undefined;
+  try {
+    const data = JSON.parse(readFileSync(inflightFile, 'utf8')) as { token?: unknown };
+    if (typeof data?.token === 'string') token = data.token;
+  } catch {
+    // Corrupt record: handled below as unrecoverable.
+  }
+  if (!token) {
+    console.error(
+      `in-flight payment record ${inflightFile} is unreadable; deleting it — if a payment was in flight, its proofs are lost`,
+    );
+    rmSync(inflightFile, { force: true });
+    return;
+  }
+  const back = await wallet.receive(token).catch(() => undefined);
+  if (back) {
+    store.proofs.push(...back);
+    save(store);
+    rmSync(inflightFile, { force: true });
+    console.log(`recovered an interrupted payment worth ${sumProofs(back)} ${UNIT}`);
+  } else {
+    console.error(
+      `an interrupted payment could not be swapped back yet; its record stays in ${inflightFile} for the next run. Token for manual recovery:\n${token}`,
+    );
+  }
+}
+
 interface PendingQuote {
   quote: string;
   request: string;
@@ -470,6 +564,7 @@ export async function payForCall(
   save: (s: WalletFile) => void,
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = fetch,
   ensureFunds?: () => Promise<void>,
+  inflightFile?: string,
 ): Promise<CallResult> {
   let sent: { keep: Proof[]; send: Proof[] };
   try {
@@ -484,6 +579,25 @@ export async function payForCall(
   store.proofs = sent.keep;
   save(store);
   const token = getEncodedToken({ mint: store.mint, proofs: sent.send, unit: store.unit });
+
+  if (inflightFile) {
+    // C3: journal the outgoing payment BEFORE the request leaves. The
+    // send proofs are already out of the wallet file, so if the process
+    // dies mid-call this record is the only pointer to them;
+    // recoverInflight() swaps the token back on the next run.
+    try {
+      writeFileSync(
+        inflightFile,
+        JSON.stringify({ token, amount: price, url, at: new Date().toISOString() }),
+        { mode: 0o600 },
+      );
+    } catch (err) {
+      console.error(
+        'paynut client: could not journal the in-flight payment; this call has no crash recovery',
+        err,
+      );
+    }
+  }
 
   let res: Response;
   try {
@@ -609,6 +723,12 @@ export async function payForCall(
       }
     }
   }
+  if (inflightFile && (res.status === 200 || reclaimed)) {
+    // The payment is fully accounted for — served, or the proofs came
+    // back — so the crash-recovery record has done its job. In every
+    // other outcome it stays, and the next run retries the swap (C3).
+    rmSync(inflightFile, { force: true });
+  }
   return { status: res.status, body, change, refund, reclaimed, error };
 }
 
@@ -645,11 +765,17 @@ async function main() {
     );
   }
 
+  // One CLI process at a time against this wallet file (C6). The 'exit'
+  // hook covers every return and throw path out of main().
+  const releaseLock = acquireWalletLock(LOCK_FILE);
+  process.once('exit', releaseLock);
+
   const wallet = new Wallet(MINT, { unit: UNIT });
   await wallet.loadMint();
   const checkUnspent = await buildUnspentCheck(wallet);
   const store = await loadStoreChecked(STORE, MINT, checkUnspent);
   const save = (s: WalletFile) => saveStore(STORE, s);
+  await recoverInflight(wallet, store, save, INFLIGHT_FILE);
 
   let res = await fetch(url);
   if (res.status === 200) {
@@ -671,8 +797,15 @@ async function main() {
     await topUp(wallet, store, topupAmount, save);
   }
 
-  const result = await payForCall(url, price, wallet, store, save, fetch, () =>
-    topUp(wallet, store, topupAmount, save),
+  const result = await payForCall(
+    url,
+    price,
+    wallet,
+    store,
+    save,
+    fetch,
+    () => topUp(wallet, store, topupAmount, save),
+    INFLIGHT_FILE,
   );
   if (result.change) console.log(`got change worth ${result.change} ${UNIT}`);
   if (result.refund) console.log(`got a refund worth ${result.refund} ${UNIT}`);

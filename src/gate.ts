@@ -94,6 +94,16 @@ export interface GateOptions {
   redeemer?: (mintUrl: string, token: string) => Promise<Proof[]>;
   /** Test seam: split `amount` out of `proofs`, returning { keep, send }. */
   splitter?: (mintUrl: string, amount: number, proofs: Proof[]) => Promise<{ keep: Proof[]; send: Proof[] }>;
+  /**
+   * Test seam (M5): after a FAILED change split, ask the mint whether the
+   * received proofs are all still unspent. 'unspent' proves the split swap
+   * never landed; 'not_unspent' or 'unknown' leave the outcome ambiguous.
+   * Defaults to the wallet's checkProofsStates.
+   */
+  splitStateCheck?: (
+    mintUrl: string,
+    proofs: Proof[],
+  ) => Promise<'unspent' | 'not_unspent' | 'unknown'>;
 }
 
 const walletPromises = new Map<string, Promise<Wallet>>();
@@ -177,6 +187,8 @@ interface StoreIndexEntry {
   redeemed?: { mint: string; proofs: Proof[]; changeProofs: Proof[] };
   refunded?: { mint: string; proofs: Proof[]; received: number; changeToken?: string };
   failed?: string;
+  /** M5: a change split whose outcome is unknown; held for reconciliation. */
+  quarantined?: string;
 }
 
 /** Upper bound on the in-memory idempotency cache; oldest entries evict first. */
@@ -190,6 +202,7 @@ export class CashuGate {
   private readonly proofStore?: ProofStore;
   private readonly redeemer: NonNullable<GateOptions['redeemer']>;
   private readonly splitter: NonNullable<GateOptions['splitter']>;
+  private readonly splitStateCheck?: GateOptions['splitStateCheck'];
 
   /** tokenHash -> the answer this process already gave for that token. */
   private readonly resultCache = new Map<string, VerifyResult>();
@@ -209,6 +222,7 @@ export class CashuGate {
     this.mints = opts.mints.map(normalizeMintUrl);
     this.onPayment = opts.onPayment;
     this.proofStore = opts.proofStore;
+    this.splitStateCheck = opts.splitStateCheck;
     this.redeemer =
       opts.redeemer ??
       (async (mintUrl, token) => {
@@ -344,6 +358,17 @@ export class CashuGate {
           detail: known.failed,
         });
       }
+      if (known.quarantined) {
+        // M5: the split outcome was never resolved. The received proofs
+        // stay journaled for manual reconciliation; no automatic path —
+        // including the H2 received-settlement below — may settle this
+        // token, because the inputs may already be spent.
+        return this.reject(tokenHash, {
+          ok: false,
+          reason: 'redeem_failed',
+          detail: known.quarantined,
+        });
+      }
       if (known.received) {
         if (this.inFlight.has(tokenHash)) {
           // The attempt that wrote this `received` record is still running
@@ -472,13 +497,36 @@ export class CashuGate {
       try {
         split = await this.splitter(mint, change, receivedProofs);
       } catch (err) {
-        // Redemption already happened, so the gate owns receivedProofs. Serving
-        // the call and keeping the full amount is the least-bad outcome: a 500
-        // would charge the payer and return neither the call nor the change.
-        console.error(
-          `paynut: change split failed for ${mint}; keeping the full ${receivedTotal} ${this.unit} received`,
-          err,
-        );
+        // The split is a mint swap: a throw can mean "never submitted" OR
+        // "the reply was lost after the mint consumed the inputs" (M5).
+        // Only the first case makes keeping receivedProofs sound, so ask
+        // the mint for the inputs' state before deciding.
+        const state = await this.checkSplitInputs(mint, receivedProofs);
+        if (state === 'unspent') {
+          // The swap provably never landed, so the gate still owns
+          // receivedProofs. Serving the call and keeping the full amount
+          // is the least-bad outcome: a 500 would charge the payer and
+          // return neither the call nor the change.
+          console.error(
+            `paynut: change split failed for ${mint} before submission; keeping the full ${receivedTotal} ${this.unit} received`,
+            err,
+          );
+        } else {
+          // Ambiguous: the inputs may be spent and the split's outputs are
+          // unknown. Booking receivedProofs as revenue could double-count
+          // spent proofs, and serving would hand out a call against money
+          // the gate may not hold. Quarantine the token instead.
+          this.markQuarantined(
+            tokenHash,
+            mint,
+            `change split outcome unknown (input state: ${state}) — held for reconciliation`,
+          );
+          return {
+            ok: false,
+            reason: 'redeem_failed',
+            detail: 'change split outcome unknown — payment held for reconciliation',
+          };
+        }
       }
       if (split) {
         const encoded = this.encodeChange(mint, split.send);
@@ -796,6 +844,12 @@ export class CashuGate {
               typeof entry.changeToken === 'string' ? entry.changeToken : undefined,
           };
         }
+      } else if (entry.type === 'redeem_quarantined') {
+        current.started = true;
+        current.quarantined =
+          typeof entry.detail === 'string'
+            ? entry.detail
+            : 'change split outcome unknown — held for reconciliation';
       } else if (entry.type === 'redeem_failed') {
         current.started = true;
         current.failed =
@@ -860,6 +914,53 @@ export class CashuGate {
       reason: 'insufficient_after_fees',
       received,
       changeToken: refund,
+    });
+  }
+
+  /**
+   * M5: are the received proofs all still unspent at the mint? Anything
+   * short of a complete, unanimous UNSPENT answer is not 'unspent'.
+   */
+  private async checkSplitInputs(
+    mint: string,
+    proofs: Proof[],
+  ): Promise<'unspent' | 'not_unspent' | 'unknown'> {
+    if (this.splitStateCheck) {
+      try {
+        return await this.splitStateCheck(mint, proofs);
+      } catch {
+        return 'unknown';
+      }
+    }
+    try {
+      const wallet = await walletFor(mint, this.unit);
+      const candidate = wallet as unknown as {
+        checkProofsStates?: (p: Proof[]) => Promise<Array<{ state?: unknown }>>;
+      };
+      if (typeof candidate.checkProofsStates !== 'function') return 'unknown';
+      const states = await candidate.checkProofsStates(proofs);
+      if (!Array.isArray(states) || states.length !== proofs.length) return 'unknown';
+      return states.every((s) => String(s.state).toUpperCase() === 'UNSPENT')
+        ? 'unspent'
+        : 'not_unspent';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** M5: park a token whose split outcome is unknown until an operator reconciles it. */
+  private markQuarantined(tokenHash: string, mint: string, detail: string): void {
+    this.inFlight.delete(tokenHash);
+    const current = this.storeIndex.get(tokenHash) ?? { started: true };
+    current.started = true;
+    current.quarantined = detail;
+    this.storeIndex.set(tokenHash, current);
+    this.appendEntry({
+      type: 'redeem_quarantined',
+      at: new Date().toISOString(),
+      mint,
+      tokenHash,
+      detail,
     });
   }
 
