@@ -10,6 +10,7 @@
 import express from 'express';
 import { paywall } from './express.js';
 import type { PaymentInfo } from './gate.js';
+import { FileProofStore } from './store.js';
 
 export const TEST_MINT = 'https://testnut.cashu.space';
 
@@ -49,7 +50,14 @@ export function createApp(env: NodeJS.ProcessEnv = process.env) {
     stats.earned += info.amount;
   };
 
-  app.get('/paid/fortune', paywall({ price, mints: [mint], onPayment }), (req, res) => {
+  // D1: the demo wires a real proof journal, like a production deployment
+  // should. Without one the gate is memory-only and every earned sat is
+  // lost on restart; the journal file holds the kept proofs (bearer money,
+  // created 0600 — keep it out of git). Override with PAYNUT_JOURNAL.
+  const journal = env.PAYNUT_JOURNAL ?? 'paynut-journal.jsonl';
+  const proofStore = new FileProofStore(journal);
+
+  app.get('/paid/fortune', paywall({ price, mints: [mint], onPayment, proofStore }), (req, res) => {
     const fortune = FORTUNES[Math.floor(Math.random() * FORTUNES.length)];
     res.json({
       fortune,

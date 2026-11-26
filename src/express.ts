@@ -44,7 +44,16 @@ export function paywall(opts: GateOptions) {
       });
       return;
     }
-    const result = await gate.verifyPayment(token);
+    // L3: Express 4 does not catch rejections from an async middleware —
+    // an unexpected throw inside verifyPayment would hang the request as
+    // an unhandled rejection instead of reaching the error handler.
+    let result: Awaited<ReturnType<typeof gate.verifyPayment>>;
+    try {
+      result = await gate.verifyPayment(token);
+    } catch (err) {
+      next(err);
+      return;
+    }
     if (!result.ok) {
       // insufficient_after_fees refunds the redeemed value in a change token.
       if (result.changeToken) res.setHeader('X-Cashu-Change', result.changeToken);

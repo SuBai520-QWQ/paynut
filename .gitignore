@@ -4,3 +4,4 @@ dist/
 # local client wallet state (contains ecash proofs = bearer money, even if test sats)
 client-wallet.json
 .paynut/
+paynut-journal.jsonl

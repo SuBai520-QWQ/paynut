@@ -143,6 +143,24 @@ export function sumProofs(proofs: Pick<Proof, 'amount'>[]): number {
   return proofs.reduce((acc, p) => acc + Number(p.amount), 0);
 }
 
+/**
+ * Validate an untrusted journal field as a proof list (L3): every entry must
+ * be an object with a finite numeric amount and a string secret, or the
+ * whole list is rejected — a corrupt record must not make sumProofs throw
+ * on the recovery path.
+ */
+function asProofs(value: unknown): Proof[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  for (const p of value) {
+    if (!p || typeof p !== 'object') return undefined;
+    const proof = p as { amount?: unknown; secret?: unknown };
+    if (!Number.isFinite(Number(proof.amount)) || typeof proof.secret !== 'string') {
+      return undefined;
+    }
+  }
+  return value as Proof[];
+}
+
 /** sha256 of the presented token string: the idempotency key. */
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
@@ -154,6 +172,8 @@ function sha256Hex(input: string): string {
  */
 interface StoreIndexEntry {
   started: boolean;
+  /** Proofs the mint handed back, journaled before the change split (H2). */
+  received?: { mint: string; proofs: Proof[] };
   redeemed?: { mint: string; proofs: Proof[]; changeProofs: Proof[] };
   refunded?: { mint: string; proofs: Proof[]; received: number; changeToken?: string };
   failed?: string;
@@ -313,14 +333,28 @@ export class CashuGate {
           detail: known.failed,
         });
       }
+      if (known.received) {
+        // H2 recovery: a previous run journaled the received proofs and then
+        // died before the split finished. The gate provably holds this value,
+        // so settle it now as a redemption that kept everything (no change
+        // was ever issued) instead of leaving the token in limbo forever.
+        this.recordRedeemed(tokenHash, known.received.mint, known.received.proofs, []);
+        return this.alreadyRedeemedFromRecord({
+          mint: known.received.mint,
+          proofs: known.received.proofs,
+          changeProofs: [],
+        });
+      }
       // Started, never completed and never aborted: the mint may or may not
       // have burned the presented proofs. Redeeming again could charge the
-      // payer twice, so the only safe answer is to refuse.
-      return this.reject(tokenHash, {
+      // payer twice, so the only safe answer is to refuse. The refusal is
+      // transient while the first attempt may still be in flight, so it is
+      // NOT cached (M1): a later retry must see the settled outcome.
+      return {
         ok: false,
         reason: 'redeem_failed',
         detail: 'previous redemption outcome unknown — not retried',
-      });
+      };
     }
 
     // getTokenMetadata parses mint/unit/total without needing the mint's
@@ -343,8 +377,11 @@ export class CashuGate {
     if (!this.mints.includes(mint)) {
       return this.reject(tokenHash, { ok: false, reason: 'untrusted_mint', detail: mint });
     }
-    if (meta.unit && meta.unit !== this.unit) {
-      return this.reject(tokenHash, { ok: false, reason: 'wrong_unit', detail: meta.unit });
+    // A unit-less token is a v3 token, and v3 means sat (L2): it must not
+    // sail through a gate configured for another unit and die at the mint.
+    const tokenUnit = meta.unit ?? 'sat';
+    if (tokenUnit !== this.unit) {
+      return this.reject(tokenHash, { ok: false, reason: 'wrong_unit', detail: tokenUnit });
     }
     const presented = meta.amount;
     if (!Number.isFinite(presented) || presented < 0) {
@@ -360,8 +397,16 @@ export class CashuGate {
 
     // Write the intent down BEFORE the mint is touched. If this process dies
     // mid-redemption the next run sees the marker and refuses to retry
-    // instead of risking a second charge.
-    this.markStarted(tokenHash);
+    // instead of risking a second charge. If the journal cannot be written
+    // the redemption must not happen at all (L4): without the marker there
+    // is no crash recovery, so abort while the token is provably untouched.
+    if (!this.markStarted(tokenHash)) {
+      return {
+        ok: false,
+        reason: 'redeem_failed',
+        detail: 'proof journal unavailable — redemption not attempted',
+      };
+    }
 
     let receivedProofs: Proof[];
     try {
@@ -378,6 +423,12 @@ export class CashuGate {
       this.markFailed(tokenHash, detail);
       return this.reject(tokenHash, { ok: false, reason: 'redeem_failed', detail });
     }
+    // H2: journal the received proofs BEFORE the split. They are bearer
+    // money that exists only in this process until written down, and the
+    // split is another mint round trip that can take seconds — a crash in
+    // between used to lose every received sat.
+    this.recordReceived(tokenHash, mint, receivedProofs);
+
     const receivedTotal = sumProofs(receivedProofs);
     if (receivedTotal < this.price) {
       // The mint's swap/input fees ate into the payment. The presented proofs
@@ -412,15 +463,17 @@ export class CashuGate {
           changeProofs = split.send;
           changeToken = encoded;
         } else {
-          // Encoding the change failed: the split's send proofs exist only in
-          // this variable, so handing them back is impossible and dropping
-          // them would burn the payer's change. Keep the full received amount
-          // in the gate's own balance instead, and let paid.amount report it
-          // honestly.
+          // Encoding the change failed (H3): the split swap already SPENT
+          // receivedProofs — the value now sits in split.keep + split.send.
+          // Keep both halves in the gate's own balance (the payer's change
+          // becomes part of the kept amount and paid.amount reports it
+          // honestly) instead of journaling spent proofs as if they were
+          // still money.
           console.error(
-            `paynut: change encoding failed for ${mint}; keeping the full ${receivedTotal} ${this.unit} received`,
+            `paynut: change encoding failed for ${mint}; keeping the full post-split value of ${receivedTotal} ${this.unit}`,
           );
-          keptProofs = receivedProofs;
+          keptProofs = [...split.keep, ...split.send];
+          changeProofs = [];
         }
       }
     }
@@ -516,23 +569,30 @@ export class CashuGate {
 
   // ---- proof journal (C1) ----
 
-  private appendEntry(entry: unknown): void {
-    if (!this.proofStore) return;
+  /** True when the entry is durable (or no store is configured). */
+  private appendEntry(entry: unknown): boolean {
+    if (!this.proofStore) return true;
     try {
       this.proofStore.append(entry);
+      return true;
     } catch (err) {
       // The journal is the only durable record of a settled payment. If it
       // cannot be written, print the record so an operator can recover the
       // proofs by hand instead of letting them evaporate.
       console.error('paynut: could not write to the proof store; record follows', entry, err);
+      return false;
     }
   }
 
-  private markStarted(tokenHash: string): void {
+  /**
+   * False when a store is configured but the marker could not be written:
+   * the caller must not touch the mint without a durable intent record (L4).
+   */
+  private markStarted(tokenHash: string): boolean {
     const current = this.storeIndex.get(tokenHash) ?? { started: false };
     current.started = true;
     this.storeIndex.set(tokenHash, current);
-    this.appendEntry({ type: 'redeem_started', at: new Date().toISOString(), tokenHash });
+    return this.appendEntry({ type: 'redeem_started', at: new Date().toISOString(), tokenHash });
   }
 
   /**
@@ -542,6 +602,10 @@ export class CashuGate {
    */
   private markAborted(tokenHash: string): void {
     this.storeIndex.delete(tokenHash);
+    // M1: a concurrent retry may have been answered (and cached) with the
+    // transient "outcome unknown" refusal while this attempt was in flight.
+    // The token was never submitted, so that cached refusal must go too.
+    this.resultCache.delete(tokenHash);
     this.appendEntry({ type: 'redeem_aborted', at: new Date().toISOString(), tokenHash });
   }
 
@@ -572,6 +636,21 @@ export class CashuGate {
       proofs,
       received,
       changeToken,
+    });
+  }
+
+  /** H2: journal the mint's output proofs before the change split runs. */
+  private recordReceived(tokenHash: string, mint: string, proofs: Proof[]): void {
+    const current = this.storeIndex.get(tokenHash) ?? { started: true };
+    current.started = true;
+    current.received = { mint, proofs };
+    this.storeIndex.set(tokenHash, current);
+    this.appendEntry({
+      type: 'received',
+      at: new Date().toISOString(),
+      mint,
+      tokenHash,
+      proofs,
     });
   }
 
@@ -630,6 +709,12 @@ export class CashuGate {
 
       if (entry.type === 'redeem_started') {
         current.started = true;
+      } else if (entry.type === 'received') {
+        current.started = true;
+        const proofs = asProofs(entry.proofs);
+        if (typeof entry.mint === 'string' && proofs) {
+          current.received = { mint: entry.mint, proofs };
+        }
       } else if (entry.type === 'redeem_aborted') {
         // started + aborted == clean: the redemption never reached the mint,
         // so this token is retryable again.
@@ -637,21 +722,21 @@ export class CashuGate {
         continue;
       } else if (entry.type === 'redeemed') {
         current.started = true;
-        if (typeof entry.mint === 'string' && Array.isArray(entry.proofs)) {
+        const proofs = asProofs(entry.proofs);
+        if (typeof entry.mint === 'string' && proofs) {
           current.redeemed = {
             mint: entry.mint,
-            proofs: entry.proofs as Proof[],
-            changeProofs: Array.isArray(entry.changeProofs)
-              ? (entry.changeProofs as Proof[])
-              : [],
+            proofs,
+            changeProofs: asProofs(entry.changeProofs) ?? [],
           };
         }
       } else if (entry.type === 'redeem_refunded') {
         current.started = true;
-        if (typeof entry.mint === 'string' && Array.isArray(entry.proofs)) {
+        const proofs = asProofs(entry.proofs);
+        if (typeof entry.mint === 'string' && proofs) {
           current.refunded = {
             mint: entry.mint,
-            proofs: entry.proofs as Proof[],
+            proofs,
             received: Number.isFinite(Number(entry.received)) ? Number(entry.received) : 0,
             changeToken:
               typeof entry.changeToken === 'string' ? entry.changeToken : undefined,

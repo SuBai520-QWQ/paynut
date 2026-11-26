@@ -8,9 +8,9 @@
  * it again.
  *
  * This module is the durable side of that: an append-only JSONL file, one
- * record per line, written with `appendFileSync` so a record is on disk before
- * the next statement runs. `readAll()` parses the file back so a restarted
- * process can see what the previous one did.
+ * record per line, written with `writeSync` + `fdatasyncSync` so a record is
+ * on stable storage before the next statement runs. `readAll()` parses the
+ * file back so a restarted process can see what the previous one did.
  *
  * Record types written by the gate:
  *   { type: 'redeem_started',  at, tokenHash }
@@ -22,7 +22,20 @@
  * may or may not have burned the presented proofs, so the gate refuses to
  * retry that token (see CashuGate.verifyPayment).
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fdatasyncSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 /**
@@ -64,33 +77,96 @@ export interface JournalEntry {
  */
 export class FileProofStore implements ProofStore {
   readonly file: string;
+  private fd?: number;
 
   constructor(file: string) {
     this.file = file;
   }
 
-  append(entry: unknown): void {
+  /**
+   * Open the journal once and keep the descriptor. On first open a torn
+   * final line (a crash mid-append left a fragment with no newline) is cut
+   * back to the last complete line (S1): left in place, the next append
+   * would be glued onto the fragment and BOTH records would be lost.
+   */
+  private ensureOpen(): number {
+    if (this.fd !== undefined) return this.fd;
     const dir = dirname(this.file);
-    if (dir && dir !== '.' && !existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
+    const dirCreated = Boolean(dir && dir !== '.' && !existsSync(dir));
+    if (dirCreated) {
+      // The journal is bearer money; its folder is owner-only (S4).
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
-    // One line, one record. appendFileSync opens/writes/closes, so the bytes
-    // are handed to the OS before this returns — that is the whole point.
-    appendFileSync(this.file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    const existed = existsSync(this.file);
+    const fd = openSync(this.file, 'a+', 0o600);
+    try {
+      // mode only applies at creation; tighten an existing loose file (S4).
+      chmodSync(this.file, 0o600);
+    } catch {
+      // Best effort: a filesystem that refuses chmod must not stop payments.
+    }
+    const size = fstatSync(fd).size;
+    if (size > 0) {
+      const tail = Buffer.alloc(1);
+      readSync(fd, tail, 0, 1, size - 1);
+      if (tail[0] !== 0x0a) {
+        // No trailing newline: find the last one and truncate after it.
+        const chunk = Buffer.alloc(Math.min(size, 64 * 1024));
+        readSync(fd, chunk, 0, chunk.length, size - chunk.length);
+        const lastNl = chunk.lastIndexOf(0x0a);
+        const keep = lastNl >= 0 ? size - chunk.length + lastNl + 1 : 0;
+        console.error(
+          `paynut: journal ${this.file} ends in a torn line; dropping ${size - keep} bytes of the incomplete record`,
+        );
+        ftruncateSync(fd, keep);
+        fdatasyncSync(fd);
+      }
+    }
+    if (!existed || dirCreated) {
+      // Make the file's own directory entry durable too (S2).
+      try {
+        const dirFd = openSync(dir && dir !== '.' ? dir : '.', 'r');
+        try {
+          fsyncSync(dirFd);
+        } finally {
+          closeSync(dirFd);
+        }
+      } catch {
+        // Some filesystems refuse directory fsync; the data fsyncs still hold.
+      }
+    }
+    this.fd = fd;
+    return fd;
+  }
+
+  append(entry: unknown): void {
+    const fd = this.ensureOpen();
+    // One line, one record, written and flushed to stable storage before
+    // this returns (S2): the gate acts on these records — most importantly
+    // it calls the mint right after `redeem_started` — so an OS-cache-only
+    // write that a power loss could drop is not durable enough.
+    writeSync(fd, `${JSON.stringify(entry)}\n`);
+    fdatasyncSync(fd);
   }
 
   readAll(): unknown[] {
     if (!existsSync(this.file)) return [];
     const raw = readFileSync(this.file, 'utf8');
+    const lines = raw.split('\n');
     const out: unknown[] = [];
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim();
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
       if (!trimmed) continue;
       try {
         out.push(JSON.parse(trimmed));
       } catch {
-        // A torn final line (crash mid-append) is expected; skip it rather
-        // than refusing to read a journal that is otherwise intact.
+        // A torn final line (crash mid-append) is expected; any OTHER bad
+        // line is corruption worth an operator's attention (S3) — a dropped
+        // `redeem_aborted` would otherwise refuse that token forever.
+        const isLast = i === lines.length - 1 || lines.slice(i + 1).every((l) => !l.trim());
+        console.error(
+          `paynut: skipping unparseable journal line ${i + 1} in ${this.file}${isLast ? ' (torn final line)' : ''}`,
+        );
       }
     }
     return out;

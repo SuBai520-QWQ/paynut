@@ -11,13 +11,17 @@
  * then pays and stores the change.
  */
 import {
+  closeSync,
   existsSync,
+  fdatasyncSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Wallet, getEncodedToken } from '@cashu/cashu-ts';
@@ -241,8 +245,17 @@ export async function loadStoreChecked(
 export function saveStore(file: string, store: WalletFile) {
   // Write-then-rename: a crash mid-write must not leave a truncated wallet
   // behind (round-1 known limit). renameSync is atomic on the same volume.
+  // The temp file is fsynced before the rename (C7): without it a power
+  // loss can land the rename on disk while the contents never arrive,
+  // leaving an empty wallet file behind.
   const tmp = `${file}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeSync(fd, JSON.stringify(store, null, 2));
+    fdatasyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   renameSync(tmp, file);
 }
 
@@ -253,13 +266,68 @@ interface PendingQuote {
 }
 
 function readPendingQuote(quoteFile: string, amount: number): PendingQuote | undefined {
+  const data = readAnyPendingQuote(quoteFile);
+  return data && data.amount === amount ? data : undefined;
+}
+
+/** Any parseable pending quote, whatever its amount (C2). */
+function readAnyPendingQuote(quoteFile: string): PendingQuote | undefined {
   try {
     const data = JSON.parse(readFileSync(quoteFile, 'utf8')) as PendingQuote;
-    if (typeof data?.quote === 'string' && data.amount === amount) return data;
+    if (
+      typeof data?.quote === 'string' &&
+      typeof data?.request === 'string' &&
+      Number.isInteger(data?.amount) &&
+      data.amount > 0
+    ) {
+      return data;
+    }
   } catch {
-    // No (readable) pending quote: a fresh one is created below.
+    // No (readable) pending quote.
   }
   return undefined;
+}
+
+/**
+ * Wait for one quote to be paid, then mint its proofs into the wallet.
+ *
+ * State handling (C1): UNPAID keeps polling; PAID mints; ISSUED means the
+ * mint already created the outputs once and this client's random secrets
+ * for them are gone — polling it as "not paid" for 120s on every run (the
+ * old behaviour) both lies and locks the wallet up. It is reported as its
+ * own error and the quote file is left in place as the recovery record.
+ * Legacy mints answer a `paid` boolean instead of a state; that maps to
+ * PAID/UNPAID.
+ *
+ * The minted proofs are saved BEFORE the quote record is deleted (H5).
+ */
+async function settleQuote(
+  wallet: Wallet,
+  store: WalletFile,
+  quote: PendingQuote,
+  save: (s: WalletFile) => void,
+  quoteFile: string,
+) {
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    const status = await wallet.checkMintQuoteBolt11(quote.quote);
+    const raw = status as { state?: unknown; paid?: unknown };
+    const state =
+      typeof raw.state === 'string' ? raw.state : raw.paid === true ? 'PAID' : 'UNPAID';
+    if (state === 'PAID') break;
+    if (state === 'ISSUED') {
+      throw new Error(
+        `mint quote ${quote.quote} is already ISSUED: the mint created the proofs for it but they were never saved to this wallet, and this client cannot restore them. The quote file ${quoteFile} is left in place as the recovery record.`,
+      );
+    }
+    if (Date.now() > deadline) throw new Error('mint quote not paid within 120s');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  const proofs = await wallet.mintProofs(quote.amount, quote.quote);
+  store.proofs.push(...proofs);
+  save(store);
+  rmSync(quoteFile, { force: true });
+  console.log(`minted ${quote.amount} ${UNIT}; balance now ${sumProofs(store.proofs)}`);
 }
 
 /**
@@ -277,33 +345,29 @@ export async function topUp(
   quoteFile: string = QUOTE_FILE,
 ) {
   let quote = readPendingQuote(quoteFile, amount);
-  if (quote) {
-    console.log(`resuming mint quote ${quote.quote} from the previous run:`);
-    console.log(quote.request);
-  } else {
+  if (!quote) {
+    // C2: a pending quote for a DIFFERENT amount must never be overwritten
+    // by the new one — if it was already paid, overwriting the file erases
+    // the only record of it and the money is gone. Settle it first.
+    const pending = readAnyPendingQuote(quoteFile);
+    if (pending) {
+      console.log(
+        `a mint quote for ${pending.amount} ${UNIT} is still pending; settling it before creating a new one:`,
+      );
+      console.log(pending.request);
+      await settleQuote(wallet, store, pending, save, quoteFile);
+    }
     const created = await wallet.createMintQuoteBolt11(amount);
     quote = { quote: created.quote, request: created.request, amount };
     writeFileSync(quoteFile, JSON.stringify(quote), { mode: 0o600 });
     console.log(`mint quote ${quote.quote}: pay this Lightning invoice to fund the wallet:`);
     console.log(quote.request);
+  } else {
+    console.log(`resuming mint quote ${quote.quote} from the previous run:`);
+    console.log(quote.request);
   }
   console.log('(test mint uses a FakeWallet: the invoice settles by itself, just wait)');
-  const deadline = Date.now() + 120_000;
-  for (;;) {
-    const status = await wallet.checkMintQuoteBolt11(quote.quote);
-    if (String(status.state) === 'PAID') break;
-    if (Date.now() > deadline) throw new Error('mint quote not paid within 120s');
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  const proofs = await wallet.mintProofs(amount, quote.quote);
-  // H5: the minted proofs are money. Persist them BEFORE the quote record is
-  // deleted: if the save throws (or the process dies here) the quote file
-  // still names the quote, so the next run can investigate instead of
-  // silently losing freshly minted proofs that nothing on disk refers to.
-  store.proofs.push(...proofs);
-  save(store);
-  rmSync(quoteFile, { force: true });
-  console.log(`minted ${amount} ${UNIT}; balance now ${sumProofs(store.proofs)}`);
+  await settleQuote(wallet, store, quote, save, quoteFile);
 }
 
 /** The slice of cashu-ts Wallet that paying needs (injectable for tests). */
@@ -365,7 +429,11 @@ export async function payForCall(
 
   let res: Response;
   try {
-    res = await fetchImpl(url, { headers: { 'X-Cashu': token } });
+    // C10: never let fetch follow a redirect with the payment attached —
+    // the X-Cashu header is a bearer token and a redirect target (another
+    // host, a CDN, an open redirect) must not receive it. A 3xx answer is
+    // handled below as a failed call and the token is reclaimed.
+    res = await fetchImpl(url, { headers: { 'X-Cashu': token }, redirect: 'manual' });
   } catch (err) {
     const back = await wallet.receive(token).catch(() => undefined);
     if (back) {
@@ -405,7 +473,9 @@ export async function payForCall(
     }
   }
 
-  const body = await res.text();
+  // C12: a connection drop while reading the body must not skip the
+  // reclaim logic below — the payment proofs are still recoverable.
+  const body = await res.text().catch(() => '');
   let reclaimed = false;
   let error: string | undefined;
   if (res.status !== 200) {
@@ -478,6 +548,18 @@ async function buildUnspentCheck(wallet: Wallet): Promise<UnspentCheck | undefin
 
 async function main() {
   const { url, topupAmount } = parseArgs(process.argv.slice(2));
+
+  // C10: a Cashu token is bearer money; do not send it over plaintext http
+  // to a remote host. Localhost demo endpoints are the exception.
+  const target = new URL(url);
+  if (
+    target.protocol === 'http:' &&
+    !['localhost', '127.0.0.1', '::1', '[::1]'].includes(target.hostname)
+  ) {
+    throw new Error(
+      `refusing to pay over plaintext http to ${target.hostname}; use an https endpoint`,
+    );
+  }
 
   const wallet = new Wallet(MINT, { unit: UNIT });
   await wallet.loadMint();
