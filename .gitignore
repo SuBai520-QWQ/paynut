@@ -2,6 +2,7 @@ node_modules/
 dist/
 *.log
 # local client wallet state (contains ecash proofs = bearer money, even if test sats)
-client-wallet.json
+# the glob also covers backups and write-then-rename temp sidecars
+client-wallet.json*
 .paynut/
 paynut-journal.jsonl

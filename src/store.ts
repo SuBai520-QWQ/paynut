@@ -110,16 +110,47 @@ export class FileProofStore implements ProofStore {
       const tail = Buffer.alloc(1);
       readSync(fd, tail, 0, 1, size - 1);
       if (tail[0] !== 0x0a) {
-        // No trailing newline: find the last one and truncate after it.
-        const chunk = Buffer.alloc(Math.min(size, 64 * 1024));
-        readSync(fd, chunk, 0, chunk.length, size - chunk.length);
-        const lastNl = chunk.lastIndexOf(0x0a);
-        const keep = lastNl >= 0 ? size - chunk.length + lastNl + 1 : 0;
-        console.error(
-          `paynut: journal ${this.file} ends in a torn line; dropping ${size - keep} bytes of the incomplete record`,
-        );
-        ftruncateSync(fd, keep);
-        fdatasyncSync(fd);
+        // No trailing newline: the final record is either complete but
+        // unterminated (a writer died after the JSON, before the newline)
+        // or torn mid-write. Scan back to the previous newline — the whole
+        // file if needed. (Codex round-2: the old scan covered only the
+        // last 64 KiB, so a longer torn record truncated the ENTIRE
+        // journal to zero, and a complete unterminated record that
+        // readAll() happily accepts was silently deleted.)
+        let keep = 0;
+        let pos = size;
+        while (pos > 0) {
+          const len = Math.min(pos, 64 * 1024);
+          const chunk = Buffer.alloc(len);
+          readSync(fd, chunk, 0, len, pos - len);
+          const lastNl = chunk.lastIndexOf(0x0a);
+          if (lastNl >= 0) {
+            keep = pos - len + lastNl + 1;
+            break;
+          }
+          pos -= len;
+        }
+        const frag = Buffer.alloc(size - keep);
+        readSync(fd, frag, 0, frag.length, keep);
+        let complete = false;
+        try {
+          JSON.parse(frag.toString('utf8').trim());
+          complete = true;
+        } catch {
+          complete = false;
+        }
+        if (complete) {
+          // A whole record: keep it, just terminate the line so the next
+          // append starts on a fresh line instead of gluing onto it.
+          writeSync(fd, '\n');
+          fdatasyncSync(fd);
+        } else {
+          console.error(
+            `paynut: journal ${this.file} ends in a torn line; dropping ${size - keep} bytes of the incomplete record`,
+          );
+          ftruncateSync(fd, keep);
+          fdatasyncSync(fd);
+        }
       }
     }
     if (!existed || dirCreated) {
@@ -144,8 +175,14 @@ export class FileProofStore implements ProofStore {
     // One line, one record, written and flushed to stable storage before
     // this returns (S2): the gate acts on these records — most importantly
     // it calls the mint right after `redeem_started` — so an OS-cache-only
-    // write that a power loss could drop is not durable enough.
-    writeSync(fd, `${JSON.stringify(entry)}\n`);
+    // write that a power loss could drop is not durable enough. writeSync
+    // may write fewer bytes than asked (Codex round-2), so loop until the
+    // whole line is out before flushing.
+    const buf = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
+    let written = 0;
+    while (written < buf.length) {
+      written += writeSync(fd, buf, written, buf.length - written);
+    }
     fdatasyncSync(fd);
   }
 

@@ -196,6 +196,8 @@ export class CashuGate {
   /** tokenHash -> what the journal says about it. */
   private readonly storeIndex = new Map<string, StoreIndexEntry>();
   private storeIndexReady = false;
+  /** tokenHashes with a redemption attempt running in THIS process. */
+  private readonly inFlight = new Set<string>();
 
   constructor(opts: GateOptions) {
     if (!Number.isInteger(opts.price) || opts.price <= 0) {
@@ -315,8 +317,17 @@ export class CashuGate {
         : cached;
     }
 
-    // Recover what a previous process wrote before it died.
-    this.ensureStoreIndex();
+    // Recover what a previous process wrote before it died. If the journal
+    // cannot be read, an empty index would let a replayed token reach the
+    // mint a second time, so refuse WITHOUT touching the mint (Codex
+    // round-2); the read is retried on the next call, not latched.
+    if (!this.ensureStoreIndex()) {
+      return {
+        ok: false,
+        reason: 'redeem_failed',
+        detail: 'proof journal unreadable — redemption not attempted',
+      };
+    }
     const known = this.storeIndex.get(tokenHash);
     if (known) {
       if (known.redeemed) {
@@ -334,6 +345,19 @@ export class CashuGate {
         });
       }
       if (known.received) {
+        if (this.inFlight.has(tokenHash)) {
+          // The attempt that wrote this `received` record is still running
+          // in THIS process and a duplicate request arrived mid-split.
+          // Settling it here would journal a premature `redeemed` record —
+          // after a restart that record outranks the attempt's own refund
+          // record and books the payer's change as revenue (Codex round-2).
+          // Answer with the same transient, uncached refusal as below.
+          return {
+            ok: false,
+            reason: 'redeem_failed',
+            detail: 'redemption already in progress — outcome unknown',
+          };
+        }
         // H2 recovery: a previous run journaled the received proofs and then
         // died before the split finished. The gate provably holds this value,
         // so settle it now as a redemption that kept everything (no change
@@ -576,10 +600,14 @@ export class CashuGate {
       this.proofStore.append(entry);
       return true;
     } catch (err) {
-      // The journal is the only durable record of a settled payment. If it
-      // cannot be written, print the record so an operator can recover the
-      // proofs by hand instead of letting them evaporate.
-      console.error('paynut: could not write to the proof store; record follows', entry, err);
+      // Journal records carry bearer proof secrets: never print the record
+      // itself into logs (Codex round-2). Type + token hash identify the
+      // record; the in-memory index still holds it for this process.
+      const e = entry as { type?: unknown; tokenHash?: unknown };
+      console.error(
+        `paynut: could not write to the proof store (record type=${String(e?.type)}, tokenHash=${String(e?.tokenHash)})`,
+        err,
+      );
       return false;
     }
   }
@@ -592,7 +620,17 @@ export class CashuGate {
     const current = this.storeIndex.get(tokenHash) ?? { started: false };
     current.started = true;
     this.storeIndex.set(tokenHash, current);
-    return this.appendEntry({ type: 'redeem_started', at: new Date().toISOString(), tokenHash });
+    this.inFlight.add(tokenHash);
+    const ok = this.appendEntry({ type: 'redeem_started', at: new Date().toISOString(), tokenHash });
+    if (!ok) {
+      // The mint was provably never touched (that is the point of L4), so
+      // roll the in-memory marker back too: a later retry must be able to
+      // attempt the redemption once the journal is writable again, instead
+      // of seeing a phantom started-only entry forever.
+      this.storeIndex.delete(tokenHash);
+      this.inFlight.delete(tokenHash);
+    }
+    return ok;
   }
 
   /**
@@ -601,6 +639,7 @@ export class CashuGate {
    * and the abort is journaled so a restarted process sees the same thing.
    */
   private markAborted(tokenHash: string): void {
+    this.inFlight.delete(tokenHash);
     this.storeIndex.delete(tokenHash);
     // M1: a concurrent retry may have been answered (and cached) with the
     // transient "outcome unknown" refusal while this attempt was in flight.
@@ -610,6 +649,7 @@ export class CashuGate {
   }
 
   private markFailed(tokenHash: string, detail: string): void {
+    this.inFlight.delete(tokenHash);
     const current = this.storeIndex.get(tokenHash) ?? { started: true };
     current.started = true;
     current.failed = detail;
@@ -624,6 +664,7 @@ export class CashuGate {
     received: number,
     changeToken: string | undefined,
   ): void {
+    this.inFlight.delete(tokenHash);
     const current = this.storeIndex.get(tokenHash) ?? { started: true };
     current.started = true;
     current.refunded = { mint, proofs, received, changeToken };
@@ -660,6 +701,7 @@ export class CashuGate {
     proofs: Proof[],
     changeProofs: Proof[],
   ): void {
+    this.inFlight.delete(tokenHash);
     const current = this.storeIndex.get(tokenHash) ?? { started: true };
     current.started = true;
     current.redeemed = { mint, proofs, changeProofs };
@@ -674,22 +716,34 @@ export class CashuGate {
     });
   }
 
-  /** Read the journal once, then keep the index current as we append. */
-  private ensureStoreIndex(): void {
-    if (this.storeIndexReady) return;
-    this.storeIndexReady = true;
+  /**
+   * Read the journal once, then keep the index current as we append.
+   * Returns false when the journal could not be read: the caller must
+   * refuse rather than redeem against an empty index (Codex round-2 — the
+   * old code latched `ready` on failure and continued with no history).
+   * The failure is not latched; the next call retries the read.
+   */
+  private ensureStoreIndex(): boolean {
+    if (this.storeIndexReady) return true;
     const store = this.proofStore;
-    if (!store) return;
+    if (!store) {
+      this.storeIndexReady = true;
+      return true;
+    }
     const readAll = store.readAll;
-    if (typeof readAll !== 'function') return;
+    if (typeof readAll !== 'function') {
+      this.storeIndexReady = true;
+      return true;
+    }
 
     let entries: unknown[];
     try {
       entries = readAll.call(store);
     } catch (err) {
-      console.error('paynut: could not read the proof store; continuing without it', err);
-      return;
+      console.error('paynut: could not read the proof store; refusing to redeem until it can be read', err);
+      return false;
     }
+    this.storeIndexReady = true;
 
     for (const raw of entries) {
       if (!raw || typeof raw !== 'object') continue;
@@ -751,6 +805,7 @@ export class CashuGate {
       }
       this.storeIndex.set(tokenHash, current);
     }
+    return true;
   }
 
   /** Rebuild a refund answer from a journal record written by an earlier run. */
@@ -784,12 +839,20 @@ export class CashuGate {
   ): VerifyResult {
     const refund = proofs.length > 0 ? this.encodeChange(mint, proofs) : undefined;
     if (proofs.length > 0 && !refund) {
-      // Encoding the refund failed: the value cannot ride back in a header, so
-      // leave the proofs in the log for manual recovery instead of letting
-      // them evaporate without a trace.
-      console.error(
-        `paynut: could not encode the insufficient_after_fees refund for ${mint}; proofs kept for manual recovery: ${JSON.stringify(proofs)}`,
-      );
+      // Encoding the refund failed: the value cannot ride back in a header.
+      // With a journal configured, markRefunded below durably records the
+      // proofs — that file is the recovery record, and bearer secrets stay
+      // out of ordinary logs (Codex round-2). With NO journal there is no
+      // durable record anywhere, so the log is the last resort (PN-N3).
+      if (this.proofStore) {
+        console.error(
+          `paynut: could not encode the insufficient_after_fees refund for ${mint}; recover the proofs from the journal's redeem_refunded record for token ${tokenHash}`,
+        );
+      } else {
+        console.error(
+          `paynut: could not encode the insufficient_after_fees refund for ${mint}; proofs kept for manual recovery: ${JSON.stringify(proofs)}`,
+        );
+      }
     }
     this.markRefunded(tokenHash, mint, proofs, received, refund);
     return this.reject(tokenHash, {

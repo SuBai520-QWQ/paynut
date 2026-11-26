@@ -14,6 +14,7 @@ import {
   closeSync,
   existsSync,
   fdatasyncSync,
+  fsyncSync,
   openSync,
   readFileSync,
   readdirSync,
@@ -251,12 +252,31 @@ export function saveStore(file: string, store: WalletFile) {
   const tmp = `${file}.tmp-${process.pid}`;
   const fd = openSync(tmp, 'w', 0o600);
   try {
-    writeSync(fd, JSON.stringify(store, null, 2));
+    // writeSync may write fewer bytes than asked (Codex round-2): loop
+    // until the whole wallet JSON is out before flushing and renaming —
+    // a short write renamed over a good wallet would brick it.
+    const buf = Buffer.from(JSON.stringify(store, null, 2), 'utf8');
+    let written = 0;
+    while (written < buf.length) {
+      written += writeSync(fd, buf, written, buf.length - written);
+    }
     fdatasyncSync(fd);
   } finally {
     closeSync(fd);
   }
   renameSync(tmp, file);
+  // C7 completion: fsync the directory so the rename itself is durable,
+  // not just the temp file's contents.
+  try {
+    const dirFd = openSync(dirname(file) || '.', 'r');
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } catch {
+    // Some filesystems refuse directory fsync; the data fsyncs still hold.
+  }
 }
 
 interface PendingQuote {
@@ -270,22 +290,60 @@ function readPendingQuote(quoteFile: string, amount: number): PendingQuote | und
   return data && data.amount === amount ? data : undefined;
 }
 
-/** Any parseable pending quote, whatever its amount (C2). */
+/** The pending quote file exists but cannot be trusted; it is never overwritten. */
+export class PendingQuoteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PendingQuoteError';
+  }
+}
+
+/** The mint already issued this quote's proofs once; see settleQuote (C1). */
+export class QuoteAlreadyIssuedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuoteAlreadyIssuedError';
+  }
+}
+
+/**
+ * Any parseable pending quote, whatever its amount (C2). Only a MISSING
+ * file means "no pending quote" (Codex round-2): a file that exists but is
+ * unreadable or invalid may be the only record of an already-paid invoice,
+ * so it aborts with a named error and is left exactly as found instead of
+ * being silently treated as absent and overwritten by a later top-up.
+ */
 function readAnyPendingQuote(quoteFile: string): PendingQuote | undefined {
+  if (!existsSync(quoteFile)) return undefined;
+  let raw: string;
   try {
-    const data = JSON.parse(readFileSync(quoteFile, 'utf8')) as PendingQuote;
-    if (
+    raw = readFileSync(quoteFile, 'utf8');
+  } catch (err) {
+    throw new PendingQuoteError(
+      `pending quote file ${quoteFile} exists but could not be read (${err instanceof Error ? err.message : String(err)}); it may record a paid invoice, so it is left untouched`,
+    );
+  }
+  let data: PendingQuote;
+  try {
+    data = JSON.parse(raw) as PendingQuote;
+  } catch {
+    throw new PendingQuoteError(
+      `pending quote file ${quoteFile} is not valid JSON; it may record a paid invoice, so it is left untouched for manual recovery`,
+    );
+  }
+  if (
+    !(
       typeof data?.quote === 'string' &&
       typeof data?.request === 'string' &&
       Number.isInteger(data?.amount) &&
       data.amount > 0
-    ) {
-      return data;
-    }
-  } catch {
-    // No (readable) pending quote.
+    )
+  ) {
+    throw new PendingQuoteError(
+      `pending quote file ${quoteFile} does not contain a valid quote; it may record a paid invoice, so it is left untouched for manual recovery`,
+    );
   }
-  return undefined;
+  return data;
 }
 
 /**
@@ -316,8 +374,8 @@ async function settleQuote(
       typeof raw.state === 'string' ? raw.state : raw.paid === true ? 'PAID' : 'UNPAID';
     if (state === 'PAID') break;
     if (state === 'ISSUED') {
-      throw new Error(
-        `mint quote ${quote.quote} is already ISSUED: the mint created the proofs for it but they were never saved to this wallet, and this client cannot restore them. The quote file ${quoteFile} is left in place as the recovery record.`,
+      throw new QuoteAlreadyIssuedError(
+        `mint quote ${quote.quote} is already ISSUED: the mint created the proofs for it exactly once, and this client cannot restore them from the quote alone. Note a crash after the proofs were saved but before this file was cleared leaves the same state — check the wallet balance before assuming a loss. The quote file ${quoteFile} is left in place as the recovery record.`,
       );
     }
     if (Date.now() > deadline) throw new Error('mint quote not paid within 120s');
@@ -448,13 +506,27 @@ export async function payForCall(
   const changeHeader = res.headers.get('x-cashu-change');
   let change = 0;
   if (changeHeader) {
+    // Receive and save are separate failure domains (Codex round-2): if
+    // receive() fails the header token is still unspent and worth printing;
+    // if receive() succeeds but save() fails, the header token is SPENT —
+    // printing it would hand the user a worthless recovery record while
+    // the real proofs evaporate with the process. Print the proofs then.
+    let changeProofs: Proof[] | undefined;
     try {
-      const changeProofs = await wallet.receive(changeHeader);
-      store.proofs.push(...changeProofs);
-      save(store);
-      change = sumProofs(changeProofs);
-    } catch (err) {
+      changeProofs = await wallet.receive(changeHeader);
+    } catch {
       console.error(`could not bank the change token; keep it for recovery:\n${changeHeader}`);
+    }
+    if (changeProofs) {
+      store.proofs.push(...changeProofs);
+      change = sumProofs(changeProofs);
+      try {
+        save(store);
+      } catch {
+        console.error(
+          `change was received but the wallet could not be saved; keep these proofs for recovery:\n${JSON.stringify(changeProofs)}`,
+        );
+      }
     }
   }
 
@@ -463,13 +535,25 @@ export async function payForCall(
   const refundHeader = res.headers.get('x-cashu-refund');
   let refund = 0;
   if (refundHeader) {
+    // Same split as the change path above: a save() failure after a
+    // successful receive() must print the received proofs, not the spent
+    // header token.
+    let refundProofs: Proof[] | undefined;
     try {
-      const refundProofs = await wallet.receive(refundHeader);
-      store.proofs.push(...refundProofs);
-      save(store);
-      refund = sumProofs(refundProofs);
-    } catch (err) {
+      refundProofs = await wallet.receive(refundHeader);
+    } catch {
       console.error(`could not bank the refund token; keep it for recovery:\n${refundHeader}`);
+    }
+    if (refundProofs) {
+      store.proofs.push(...refundProofs);
+      refund = sumProofs(refundProofs);
+      try {
+        save(store);
+      } catch {
+        console.error(
+          `refund was received but the wallet could not be saved; keep these proofs for recovery:\n${JSON.stringify(refundProofs)}`,
+        );
+      }
     }
   }
 
