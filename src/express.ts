@@ -35,6 +35,7 @@ declare global {
 export function paywall(opts: GateOptions) {
   const gate = new CashuGate(opts);
   return async (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
     const token = req.get('x-cashu');
     if (!token) {
       res.status(402).json({

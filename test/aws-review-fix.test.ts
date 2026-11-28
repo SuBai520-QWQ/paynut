@@ -79,7 +79,7 @@ test('H3: change-encoding failure keeps the post-split proofs, not the spent inp
   assert.equal(sumProofs(redeemed.proofs), 8);
 });
 
-test('H2: a journal with received-but-not-redeemed settles as already_redeemed, mint untouched', async () => {
+test('H2/M2: replay quarantines an orphaned received record without settling or contacting the mint', async (t) => {
   const token = tokenFor([8], 'sat');
   const receivedProofs = [fakeProof(8)];
   const { store, entries } = memoryStore([
@@ -92,26 +92,28 @@ test('H2: a journal with received-but-not-redeemed settles as already_redeemed, 
       proofs: receivedProofs,
     },
   ]);
-  let redeemerCalled = false;
+  const mintCall = t.mock.fn(async () => { throw new Error('unexpected mint call'); });
+  const onPayment = t.mock.fn();
   const gate = new CashuGate({
     price: 5,
     mints: [MINT],
     proofStore: store,
-    redeemer: async () => {
-      redeemerCalled = true;
-      return [fakeProof(8)];
-    },
+    redeemer: mintCall,
+    splitter: mintCall,
+    splitStateCheck: mintCall,
+    onPayment,
   });
   const res = await gate.verifyPayment(token);
-  assert.equal(redeemerCalled, false, 'the mint must not be asked twice');
-  assert.equal(res.ok, false);
-  if (!res.ok) {
-    assert.equal(res.reason, 'already_redeemed');
-    assert.equal(res.received, 8);
-  }
-  assert.ok(
-    entries.some((e) => (e as { type?: string }).type === 'redeemed'),
-    'recovery finalizes the journal with a redeemed entry',
+  assert.deepEqual(res, {
+    ok: false,
+    reason: 'redeem_failed',
+    detail: 'recovery state unresolved — held for reconciliation',
+  });
+  assert.equal(mintCall.mock.callCount(), 0);
+  assert.equal(onPayment.mock.callCount(), 0);
+  assert.deepEqual(
+    entries.map((entry) => (entry as { type: string }).type),
+    ['redeem_started', 'received', 'redeem_quarantined'],
   );
 });
 

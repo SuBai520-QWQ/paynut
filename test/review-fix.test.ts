@@ -144,6 +144,36 @@ test('express puts the refund token on the 402 response', async () => {
   }
 });
 
+test('paywall sets no-store on unpaid, successful and refunded responses', async () => {
+  const app = express();
+  app.get(
+    '/paid',
+    paywall({ price: 5, mints: [MINT], redeemer: async () => [fakeProof(5)] }),
+    (req, res) => res.sendStatus(req.query.fail ? 503 : 200),
+  );
+  const server = await new Promise<http.Server>((resolve) => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  try {
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}/paid`;
+    const unpaid = await fetch(url);
+    assert.equal(unpaid.status, 402);
+    assert.equal(unpaid.headers.get('cache-control'), 'no-store');
+
+    const paid = await fetch(url, { headers: { 'X-Cashu': tokenFor([5]) } });
+    assert.equal(paid.status, 200);
+    assert.equal(paid.headers.get('cache-control'), 'no-store');
+
+    const refunded = await fetch(`${url}?fail=1`, { headers: { 'X-Cashu': tokenFor([5]) } });
+    assert.equal(refunded.status, 503);
+    assert.ok(refunded.headers.get('x-cashu-refund'));
+    assert.equal(refunded.headers.get('cache-control'), 'no-store');
+  } finally {
+    server.close();
+  }
+});
+
 test('a throwing onPayment does not lose a settled payment', async (t) => {
   t.mock.method(console, 'error', () => {});
   const gate = new CashuGate({

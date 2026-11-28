@@ -360,9 +360,8 @@ export class CashuGate {
       }
       if (known.quarantined) {
         // M5: the split outcome was never resolved. The received proofs
-        // stay journaled for manual reconciliation; no automatic path —
-        // including the H2 received-settlement below — may settle this
-        // token, because the inputs may already be spent.
+        // stay journaled for manual reconciliation because the inputs
+        // may already be spent.
         return this.reject(tokenHash, {
           ok: false,
           reason: 'redeem_failed',
@@ -383,16 +382,11 @@ export class CashuGate {
             detail: 'redemption already in progress — outcome unknown',
           };
         }
-        // H2 recovery: a previous run journaled the received proofs and then
-        // died before the split finished. The gate provably holds this value,
-        // so settle it now as a redemption that kept everything (no change
-        // was ever issued) instead of leaving the token in limbo forever.
-        this.recordRedeemed(tokenHash, known.received.mint, known.received.proofs, []);
-        return this.alreadyRedeemedFromRecord({
-          mint: known.received.mint,
-          proofs: known.received.proofs,
-          changeProofs: [],
-        });
+        // A received record alone proves neither that the split inputs
+        // are still unspent nor that the payer received their change or refund.
+        const detail = 'recovery state unresolved — held for reconciliation';
+        this.markQuarantined(tokenHash, known.received.mint, detail);
+        return { ok: false, reason: 'redeem_failed', detail };
       }
       // Started, never completed and never aborted: the mint may or may not
       // have burned the presented proofs. Redeeming again could charge the
